@@ -9,7 +9,7 @@ import os, re, sys
 from collections import Counter, defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from analyze_mznc_results import parse_log, classify, solve_kind, num  # noqa: E402
+from analyze_mznc_results import parse_log, classify, solve_kind, num, distinct_nodes  # noqa: E402
 
 import matplotlib
 matplotlib.use("Agg")
@@ -72,7 +72,7 @@ def load(d, fzn_dir, base=None):
                 mode = "restart"
             st, marker, sols, ec, wall = parse_log(path)
             status = classify(st, marker, sols, ec, kind, T)
-            nodes, t = num(st.get("nodes")), num(st.get("solveTime"))
+            nodes, t = distinct_nodes(st), num(st.get("solveTime"))  # each tree node counted once
             runs[inst][mode] = dict(
                 T=T, kind=kind, status=status, wall=wall, nodes=nodes,
                 time=t if status in DONE else None,
@@ -170,8 +170,8 @@ def draw_instance(sf, inst, mm, page_of, NB):
     ax.axis("off")
     rows = [
         ["time", f_time(a), f_time(b), ratio(b and b["time"], a and a["time"]) if cat == "both" else ""],
-        ["nodes explored", f_int(a and a["nodes"]), f_int(b and b["nodes"]), ratio(a and a["nodes"], b and b["nodes"])],
-        ["nodes / s", f_int(a and a["nps"]), f_int(b and b["nps"]), ratio(a and a["nps"], b and b["nps"])],
+        ["distinct nodes", f_int(a and a["nodes"]), f_int(b and b["nodes"]), ratio(a and a["nodes"], b and b["nodes"])],
+        ["distinct nodes / s", f_int(a and a["nps"]), f_int(b and b["nps"]), ratio(a and a["nps"], b and b["nps"])],
         ["best objective", f_obj(a), f_obj(b), obj_cmp(a, b)],
         ["restarts", "off" if a else "–", f_int(b and b["restarts"]),
          f"first at {b['first_restart']:,.1f} s" if b and b["restarts"] and b["first_restart"] is not None else ""],
@@ -305,7 +305,7 @@ def overview(pdf, d, runs, page_of, base=None):
     listing("Finished by both", both, None, cols, row)
     listing("Crashed", crash, None, cols,
             lambda i: [i, f_time(runs[i].get("norestart")), f_time(runs[i].get("restart")), "", str(page_of[i])])
-    fig.text(0.07, 0.02, "time = solveTime when the search completed (optimal / unsat); nodes/s = nodes / solveTime; "
+    fig.text(0.07, 0.02, "time = solveTime when the search completed (optimal / unsat); nodes = distinct nodes of the search tree, each counted once (repeated dive nodes excluded); nodes/s = distinct nodes / solveTime;\n"
              "active blocks = (100 − idle %) × launched blocks, per 5% slice of the kernel time;\n"
              "red line = end of the search (kernel time); each plot's x axis = its own run's kernel time; dashed line = blocks launched when fewer than the maximum.", fontsize=6.5, color=MUTED)
     pdf.savefig(fig)

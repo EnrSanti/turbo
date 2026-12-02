@@ -1,0 +1,8 @@
+{
+  // Use c_cpp_properties.json instead of CMake Tools: CMake reports the host (g++) view of the
+  // files, where __CUDACC__ is never defined, so all CUDA code would appear greyed out.
+  "C_Cpp.default.configurationProvider": "",
+  "files.associations": {
+    "*.cu": "cuda-cpp"
+  }
+}

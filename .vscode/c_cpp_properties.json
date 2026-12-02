@@ -1,0 +1,29 @@
+{
+    "configurations": [
+        {
+            "name": "Linux",
+            "compilerPath": "/usr/bin/g++",
+            "includePath": [
+                "${workspaceFolder}/**",
+                "/usr/local/cuda-12.6/include",
+                "${workspaceFolder}/build/gpu-release/_deps/cuda_battery-src/include"
+            ],
+            "defines": [
+                "__CUDACC__",
+                "__NVCC__",
+                "CUDA_THREADS_PER_BLOCK=256",
+                "TURBO_ITV_BITS=32",
+                "TURBO_NO_ENTAILED_PROP_REMOVAL",
+                "DISABLE_FULL_GPU_SOLVING",
+                "DISABLE_HYBRID_GPU_SOLVING",
+                "__CUDA_ARCH__=890"
+            ],
+            "forcedInclude": [
+                "/usr/local/cuda-12.6/include/cuda_runtime.h"
+            ],
+            "cppStandard": "c++20",
+            "intelliSenseMode": "linux-gcc-x64"
+        }
+    ],
+    "version": 4
+}

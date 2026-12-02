@@ -929,6 +929,7 @@ __global__ void gpu_barebones_solve(UnifiedData* unified_data, GridData* grid_da
       //C' Rebuild the open node (item) idx >> enr_s_bits from the snapshot of the block that left it:
       // copy its root store, re-apply its path down to level k, then take child c at level k (as a backtrack does, step IV).
       else {
+        // i prepare the current subproblem 
         if(threadIdx.x == 0) {
           enr_cur_item = grid_data->enr_items[block_data.subproblem_idx >> enr_s_bits];
         }
@@ -939,13 +940,14 @@ __global__ void gpu_barebones_solve(UnifiedData* unified_data, GridData* grid_da
           has_changed = true;
         }
         __syncthreads();
-        int item_k = static_cast<int>(enr_cur_item.k);
+        int item_k = static_cast<int>(enr_cur_item.k); //the depth of my open subnode
         while(has_changed) {
-          __syncthreads();
+          __syncthreads(); //needed?
           if(threadIdx.x == 0) {
             has_changed = false;
           }
           __syncthreads();
+          //re apply the path down to level k (fron the stack) to the current store
           for(int i = threadIdx.x; i < item_k; i += blockDim.x) {
             if(block_data.store->embed(src.enr_snap_dec[i].var, src.enr_snap_dec[i].current())) {
               has_changed = true;
@@ -953,6 +955,7 @@ __global__ void gpu_barebones_solve(UnifiedData* unified_data, GridData* grid_da
           }
           __syncthreads();
         }
+        //last step (needed for "internal/not at the bottom" open nodes)
         if(threadIdx.x == 0) {
           block_data.store->embed(src.enr_snap_dec[item_k].var, src.enr_snap_dec[item_k].children[enr_cur_item.c]);
           block_data.current_strategy = src.enr_snap_root_strategy; // next_unassigned_var stays 0 (step C): the split skips the assigned variables.
@@ -965,8 +968,8 @@ __global__ void gpu_barebones_solve(UnifiedData* unified_data, GridData* grid_da
       #endif
 
 
-      //ENR needed(?)
-      __syncthreads();
+      //ENR needed guess not
+      //__syncthreads();
 
       // D. Dive into the search tree until we reach the target subproblem.
       remaining_depth = enr_s_bits; //ENR CODE: was config.subproblems_power
@@ -1047,7 +1050,7 @@ __global__ void gpu_barebones_solve(UnifiedData* unified_data, GridData* grid_da
         if(threadIdx.x == 0) {
           size_t next_subproblem_idx = ((block_data.subproblem_idx >> remaining_depth) + size_t{1}) << remaining_depth;
           // Make sure the subtree is skipped.
-          //ENR CODE -- begin (bug fix): `meet` is load/compare/store, not an atomic max: between the load and the store other blocks can
+          //ENR CODE (claudione) -- begin (bug fix): `meet` is load/compare/store, not an atomic max: between the load and the store other blocks can
           // increment the counter past next_subproblem_idx, and the store would move it BACK, handing out the same indices twice.
           // while(grid_data->next_subproblem.meet(ZLB<size_t, bt::local_memory>(next_subproblem_idx))) {}
           grid_data->next_subproblem.atomic().fetch_max(next_subproblem_idx, cuda::memory_order_relaxed);
@@ -1202,9 +1205,10 @@ __global__ void gpu_barebones_solve(UnifiedData* unified_data, GridData* grid_da
           }
 
           //ENR CODE -- begin: checked at the END of the body, so `root_store` has been taken (depth 0) and the last split
-          // or backtrack is embedded but not propagated: the current node is unexplored, nothing is lost or done twice.
+          // or backtrack is embedded but not propagated: the current node is unexplored
+          //if my local flag is restart
           if(enr_restart) {
-            if(threadIdx.x == 0) {
+            if(threadIdx.x == 0) { //set the problem as open for the next round (the snapshot is already taken)
               enr_open_subproblem = !stop;
             }
             __syncthreads();
@@ -1239,15 +1243,15 @@ __global__ void gpu_barebones_solve(UnifiedData* unified_data, GridData* grid_da
     // Without -restart, leave now (same value in every block): the kernel ends exactly as before.
     if(!grid_data->enr_restart_enabled) {
       break;
-    }
-    {
+    }else{
       auto grid = cooperative_groups::this_grid();
       if(threadIdx.x == 0) {
         // A block that left the loop without stop and without restart ran out of work: it is idle.
-        // The idle block that brings the count to the threshold raises the flag (exactly one block, fetch_add values are unique);
+        // The idle block that brings the count to the threshold raises the flag
         // the busy blocks see it in propagate() and stop at the end of their current node.
         if(!stop && !enr_restart) {
           int idle = grid_data->enr_idle_blocks.fetch_add(1, cuda::memory_order_relaxed) + 1;
+          //signal
           if(idle == grid_data->enr_restart_threshold) {
             grid_data->enr_restart_flag.store(1, cuda::memory_order_relaxed);
             grid_data->enr_raise_ns = enr_restart_now_ns(); //ENR STATS
@@ -1261,14 +1265,15 @@ __global__ void gpu_barebones_solve(UnifiedData* unified_data, GridData* grid_da
       grid.sync(); // S1: nobody explores; every stack, root_store and best_bound is frozen; nobody reads the snapshots, the counter or the flag.
       enr_round++;
 
-      // Harvest: a block stopped by the restart publishes its open nodes. It writes only its own snapshot,
-      // its own range of `items` (reserved with one atomicAdd) and the counter enr_n_items[round & 1].
+      // Harvest: a block stopped by the restart publishes its open nodes. It writes only its own snapshot
       if(enr_open_subproblem) {
+        //store in snapshot the stack and domains
         if(threadIdx.x == 0 && block_data.enr_snap_dec.size() < block_data.decisions.size()) {
           block_data.enr_snap_dec.resize(block_data.decisions.size()); // `decisions` may have grown (push_decision doubles it).
         }
         __syncthreads();
         block_data.root_store->copy_to(group, *block_data.enr_snap_store);
+        //copy data
         for(int i = threadIdx.x; i < block_data.depth; i += blockDim.x) {
           LightBranch<Itv>& d = block_data.enr_snap_dec[i];
           const LightBranch<Itv>& e = block_data.decisions[i];
@@ -1277,21 +1282,26 @@ __global__ void gpu_barebones_solve(UnifiedData* unified_data, GridData* grid_da
           d.children[1] = e.children[1];
           d.current_idx = e.current_idx;
         }
+
+
         if(threadIdx.x == 0) {
           int depth = block_data.depth;
           block_data.enr_snap_root_strategy = block_data.snapshot_root_strategy;
+          //if i don't have only the root of not finished (-1)
           if(depth >= 1) {
             // Open nodes: (k, 1) for every level whose right branch was never started (current_idx == 0),
             // plus the current node (depth-1, current_idx of the top level). No left branch other than the current one can be open.
             int pending = 0;
+            //count the subproblem numbers
             for(int k = 0; k < depth; ++k) {
               if(block_data.decisions[k].current_idx == 0) { ++pending; }
             }
+
             int keep = pending;   // pending right branches published.
             int last_k = depth - 1; // the last item is (last_k, current_idx of last_k).
-            if(pending + 1 > grid_data->enr_items_per_block) {
+            if(pending + 1 > grid_data->enr_items_per_block) { //1024
               // Quota exceeded (never expected): keep the shallowest pending right branches and cover everything deeper
-              // by the left child of the last kept level (it re-explores some refuted parts, but nothing is lost).
+              // by the left child of the last kept level (it re-explores some refuted parts, nothing is lost).
               keep = grid_data->enr_items_per_block - 1;
               int seen = 0;
               for(int k = 0; k < depth; ++k) {
@@ -1299,6 +1309,7 @@ __global__ void gpu_barebones_solve(UnifiedData* unified_data, GridData* grid_da
               }
               grid_data->enr_st_truncated.fetch_add(1, cuda::memory_order_relaxed); //ENR STATS
             }
+
             int m = keep + 1;
             int w = grid_data->enr_n_items[enr_round & 1].fetch_add(m, cuda::memory_order_relaxed);
             int seen = 0;
@@ -1310,6 +1321,7 @@ __global__ void gpu_barebones_solve(UnifiedData* unified_data, GridData* grid_da
                 ++w; ++seen;
               }
             }
+            //last node (current)
             grid_data->enr_items[w].snap = blockIdx.x;
             grid_data->enr_items[w].k = last_k;
             grid_data->enr_items[w].c = block_data.decisions[last_k].current_idx;
@@ -1327,6 +1339,7 @@ __global__ void gpu_barebones_solve(UnifiedData* unified_data, GridData* grid_da
         }
         // (2) the host flag, read once: every block sees the same value after S3.
         grid_data->enr_host_stop = unified_data->stop.test();
+
         //ENR STATS -- begin: drain time of this barrier (flag raised -> all blocks at S1).
         if(grid_data->enr_restart_flag.load(cuda::memory_order_relaxed) != 0) {
           grid_data->enr_pending_drain_ns = now - grid_data->enr_raise_ns;
@@ -1335,12 +1348,14 @@ __global__ void gpu_barebones_solve(UnifiedData* unified_data, GridData* grid_da
         else {
           grid_data->enr_pending_drain_ns = -1;
         }
+        
         //ENR STATS -- end
         // (3) counter: blocks 0..B-1 start on their own index, the counter hands out B onward (a store, meet() only increases).
         grid_data->next_subproblem = ZLB<size_t, bt::local_memory>(grid_data->blocks.size());
         // (4)(5)
         grid_data->enr_idle_blocks.store(0, cuda::memory_order_relaxed);
         grid_data->enr_restart_flag.store(0, cuda::memory_order_relaxed);
+
         // (6) the counter the NEXT restart will fill (the current one is being filled and is read after S3).
         grid_data->enr_n_items[(enr_round + 1) & 1].store(0, cuda::memory_order_relaxed);
       }
@@ -1348,7 +1363,7 @@ __global__ void gpu_barebones_solve(UnifiedData* unified_data, GridData* grid_da
       grid.sync(); // S3: items, enr_n_items and the reset are visible to every block.
 
       size_t n = static_cast<size_t>(grid_data->enr_n_items[enr_round & 1].load(cuda::memory_order_relaxed));
-      bool finished = grid_data->enr_host_stop || n == 0; // same value in every block.
+      bool finished = grid_data->enr_host_stop || n == 0; // same value in every block else i will have deadlock
       if(threadIdx.x == 0) {
         auto now = cuda::std::chrono::system_clock::now(); //ENR STATS
         int64_t wait_end = cuda::std::chrono::duration_cast<cuda::std::chrono::nanoseconds>(now - block_data.start_time).count(); //ENR STATS
@@ -1361,6 +1376,7 @@ __global__ void gpu_barebones_solve(UnifiedData* unified_data, GridData* grid_da
         block_data.enr_ph_t = now; //ENR STATS: the wait is not charged to any phase.
         block_data.timer = now;    //ENR STATS: nor to the timers (TIMEPOINT).
         block_data.enr_after_restore = false; //ENR STATS: a backtrack interrupted by the restart is not followed by its fixpoint.
+        
         if(!finished) {
           // Split depth: smallest s with n * 2^s >= T, so the round has at least T subproblems.
           int s = 0;
@@ -1390,6 +1406,7 @@ __global__ void gpu_barebones_solve(UnifiedData* unified_data, GridData* grid_da
         }
       }
       __syncthreads();
+
       if(finished) {
         break;
       }

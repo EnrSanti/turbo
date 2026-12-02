@@ -45,6 +45,22 @@ def stat_key(k):
     return k[4:] if k.startswith("enr_") and k[4:] in RENAMED_STATS else k
 
 
+def distinct_nodes(st):
+    """Nodes of the search tree, each counted once (enr_tree_nodes, older logs: tree_nodes).
+    `nodes` also counts the dive nodes re-propagated by every subproblem sharing a dive prefix
+    (EPS split, and the re-split of the open nodes after each restart). Falls back to `nodes` if absent."""
+    t = num(st.get("tree_nodes"))
+    return t if t is not None else num(st.get("nodes"))
+
+
+def distinct_kernel_nps(st):
+    """Distinct nodes per second of kernel time (kernel time = nodes / enr_kernel_nodes_per_sec)."""
+    n, k, d = num(st.get("nodes")), num(st.get("enr_kernel_nodes_per_sec")), distinct_nodes(st)
+    if not n or not k or d is None:
+        return None
+    return d / (n / k)
+
+
 def parse_log(path):
     st, marker, sols, exit_code, wall = {}, None, 0, None, None
     with open(path, errors="replace") as f:
@@ -126,20 +142,20 @@ def main():
             T, mode = int(m.group(1)), m.group(2)
             st, marker, sols, ec, wall = parse_log(os.path.join(p, fn))
             status = classify(st, marker, sols, ec, kind, T)
-            nodes = num(st.get("nodes"))
+            nodes, nodes_all = distinct_nodes(st), num(st.get("nodes"))
             t = num(st.get("solveTime"))                  # real wall solve time (solve_time is /40, upstream bug)
             done = status in ("OPTIMAL", "UNSAT", "SOLVED")
             obj = num(st.get("objective")) if sols > 0 else None
             rows.append(dict(
                 instance=inst, family=inst.split("__")[0], mode=mode, T=T, kind=kind or "?",
-                status=status, nodes=nodes,
+                status=status, nodes=nodes, nodes_all=nodes_all,
                 time_s=t if done else None,
                 run_s=t if t is not None else wall,
                 best_obj=obj,
                 best_obj_time_s=num(st.get("best_obj_time")) if obj is not None else None,
                 idle_pct=num(st.get("enr_pct_idle")),
                 nodes_per_s=(nodes / t) if (nodes and t) else None,
-                kernel_nodes_per_s=num(st.get("enr_kernel_nodes_per_sec")),
+                kernel_nodes_per_s=distinct_kernel_nps(st),
                 restarts=num(st.get("restarts")),
                 blocks_done=num(st.get("num_blocks_done")),
                 solutions=sols, exit_code=ec, wall_s=wall,
@@ -159,9 +175,10 @@ def main():
     out = []
     P = out.append
     P(f"# MZC 2024 results: `{d}`" + (f" vs baseline `{base}`" if base else "") + "\n")
-    P("Columns: **status**; **nodes** explored; **time** = solve time in s, only when search completed "
+    P("Columns: **status**; **nodes** = distinct nodes of the search tree, each counted once (`enr_tree_nodes`: "
+      "dive nodes re-propagated by several subproblems are not counted again; the raw count is `nodes_all` in summary.csv); **time** = solve time in s, only when search completed "
       "(optimal / unsat / solved), else `–`; **idle** = enr_pct_idle; **best** = best objective found; "
-      "**n/s** = nodes / solveTime (whole run).\n")
+      "**n/s** = distinct nodes / solveTime (whole run).\n")
 
     # status counts
     P("## Outcome counts\n")
