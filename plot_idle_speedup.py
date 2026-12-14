@@ -2,7 +2,11 @@
 """Idle-bound plot: max throughput speedup of a restart mode vs the no-restart idle.
 
 usage: plot_idle_speedup.py SUMMARY_CSV [--mode restart_each] [--base norestart] [-o OUT.png]
-                             [--tree RDIR BDIR [--estimate-base-from EDIR]]
+                             [--tree RDIR BDIR [--estimate-base-from EDIR]] [--norm-node-time]
+  --norm-node-time  normalize by the minimum node exploration time: both runs are given the same busy time
+                    per node t_min = min(t_base, t_mode), t = kernel time x (1 - idle) x blocks / nodes, so
+                    speedup_norm = speedup x t_mode / t_base (= busy-time ratio (100-idle_mode)/(100-idle_base)).
+                    Removes the per-node cost difference; the raw dots are drawn in grey. Output *_nodetime.png.
 
   --tree RDIR BDIR  count each node once: speedup = (enr_tree_nodes / kernel time) of RDIR/<inst>/*_<mode>.log
                     over the same of BDIR/<inst>/*_<base>.log (kernel time = nodes / kernel_nodes_per_s).
@@ -62,16 +66,17 @@ def main():
     if not a:
         sys.exit(__doc__)
     path, mode, base, out = a[0], 'restart_each', 'norestart', None
-    tree, edir = None, None
+    tree, edir, norm = None, None, False
     i = 1
     while i < len(a):
         if a[i] == '--tree': tree = (a[i + 1], a[i + 2]); i += 3; continue
         if a[i] == '--estimate-base-from': edir = a[i + 1]; i += 2; continue
+        if a[i] == '--norm-node-time': norm = True; i += 1; continue
         if a[i] == '--mode': mode = a[i + 1]; i += 2
         elif a[i] == '--base': base = a[i + 1]; i += 2
         elif a[i] == '-o': out = a[i + 1]; i += 2
         else: sys.exit('unknown option ' + a[i])
-    out = out or os.path.join(os.path.dirname(path), 'idle_vs_speedup_%s%s.png' % (mode, '_tree' if tree else ''))
+    out = out or os.path.join(os.path.dirname(path), 'idle_vs_speedup_%s%s%s.png' % (mode, '_tree' if tree else '', '_nodetime' if norm else ''))
 
     rows = {}
     for r in csv.DictReader(open(path)):
@@ -96,7 +101,16 @@ def main():
         except (KeyError, ValueError, ZeroDivisionError, TypeError):
             skipped.append(inst)
             continue
-        pts.append((idle, s, inst))
+        raw = s
+        if norm:
+            try:
+                kt = lambda r: float(r['nodes']) / float(r['kernel_nodes_per_s'])
+                tpn = lambda r: kt(r) * (1 - float(r['idle_pct']) / 100) / float(r['nodes'])
+                s = raw * tpn(d[mode]) / tpn(d[base])
+            except (KeyError, ValueError, ZeroDivisionError, TypeError):
+                skipped.append(inst)
+                continue
+        pts.append((idle, s, inst, raw))
     pts.sort()
     T = next(iter(rows.values()))[base]['T']
 
@@ -114,23 +128,27 @@ def main():
     xs = [x / 10 for x in range(0, 996)]
     ax.plot(xs, [100 / (100 - x) for x in xs], color=ORANGE, linewidth=2, zorder=2,
             label='max speedup = 100 / (100 − idle)')
+    if norm:
+        ax.scatter([p[0] for p in pts], [p[3] for p in pts], s=14, color='#b5b5b5', edgecolor='none', zorder=3,
+                   label='raw measured speedup (before normalization)')
     # measured dots
     n0 = sum(1 for p in pts if p[0] < 1)
     ax.scatter([p[0] for p in pts], [p[1] for p in pts], s=34, color=BLUE, edgecolor='white',
-               linewidth=1.2, zorder=4, label='measured: %s, %s ÷ %s, %d instances\n(%d of them at < 1%% idle overlap at 1.00×)%s' % (
-                   'distinct nodes/s (each node counted once)', mode, base, len(pts), n0,
+               linewidth=1.2, zorder=4, label='%s: %s, %s ÷ %s, %d instances\n(%d of them at < 1%% idle overlap at 1.00×)%s' % (
+                   'normalized' if norm else 'measured',
+                   'distinct nodes/s at the minimum node time of the two runs' if norm else 'distinct nodes/s (each node counted once)', mode, base, len(pts), n0,
                    '\n%s distinct nodes estimated for %d instances (see script)' % (base, n_est) if n_est else ''))
     ax.set_xlim(-2, 102)
-    ymin = min([0.8] + [p[1] * 0.85 for p in pts])
+    ymin = min([0.8] + [p[1] * 0.85 for p in pts] + ([p[3] * 0.85 for p in pts] if norm else []))
     ax.set_ylim(ymin, 300)
-    ticks = [t for t in (0.5, 0.75) if t > ymin] + [1, 1.5, 2, 3, 5, 10, 20, 50, 100, 200]
+    ticks = [t for t in (0.05, 0.1, 0.2, 0.3, 0.5, 0.75) if t > ymin] + [1, 1.5, 2, 3, 5, 10, 20, 50, 100, 200]
     ax.yaxis.set_major_locator(FixedLocator(ticks))
     ax.yaxis.set_minor_locator(NullLocator())
     ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: '%g×' % v))
     ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: '%g%%' % v))
     ax.set_xlabel('mean idle without restart (% of block time)', color=INK)
-    ax.set_ylabel('speedup (distinct nodes/s, log scale)', color=INK)
-    ax.set_title('Idle bound vs measured speedup — %s vs %s, MZC 2024, %s s, A100 216 blocks' % (mode, base, T),
+    ax.set_ylabel('speedup (distinct nodes/s%s, log scale)' % (', same node time' if norm else ''), color=INK)
+    ax.set_title(('Idle bound vs speedup at equal node time' if norm else 'Idle bound vs measured speedup') + ' — %s vs %s, %s s, A100 216 blocks' % (mode, base, T),
                  color=INK, fontsize=11, loc='left')
     leg = ax.legend(loc='upper left', frameon=False, fontsize=9)
     for t in leg.get_texts():

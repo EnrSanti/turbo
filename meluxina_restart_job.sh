@@ -35,7 +35,7 @@
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=64
 #SBATCH --gpus-per-task=4
-#SBATCH --time=19:00:00
+#SBATCH --time=15:00:00
 #SBATCH --output=slurm-restart-%A_%a.out
 #SBATCH --error=slurm-restart-%A_%a.out
 
@@ -64,9 +64,11 @@ export BUILD_DIR=${BUILD_DIR:-build/gpu-release-a100}   # override per job to av
 export JOBS=$SLURM_CPUS_PER_TASK
 export CUDA_HOME=$(dirname "$(dirname "$(command -v nvcc)")")
 
-## The series: MZC 2024, 1200 s, no restart and -restart 10 (override with --export=ALL,TIMEOUTS=...,RESTARTS=...).
-export TIMEOUTS=${TIMEOUTS:-1200}
-export RESTARTS=${RESTARTS:-"NONE 10"}
+## The series: restart_each_2000s_sub300 = MZC 2024, 2000 s, -restart_each_block only, -subfactor 300
+## (override with --export=ALL,TIMEOUTS=...,RESTARTS=...,OPTS=...).
+export TIMEOUTS=${TIMEOUTS:-2000}
+export RESTARTS=${RESTARTS:-EACH}
+export OPTS=${OPTS:-"-s -subfactor 300"}
 export OUT_DIR=${OUT_DIR:-logs/mznc2024_${SLURM_ARRAY_JOB_ID:-$SLURM_JOB_ID}}
 
 EXTRA=()
