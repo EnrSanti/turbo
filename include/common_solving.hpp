@@ -535,72 +535,6 @@ public:
 #endif
   }
 
-  //ENR STATS -- begin: step-by-step trace of the simplification, enabled with ENR_PRINT_CP=2.
-  /** Debug level from the environment variable ENR_PRINT_CP (0 if unset). 1 = dumps before/after, 2 = also the trace below. */
-  int enr_level() const {
-    const char* e = std::getenv("ENR_PRINT_CP");
-    return e == nullptr ? 0 : std::atoi(e);
-  }
-
-  const char* enr_name(int x) const { return env.name_of(AVar(store->aty(), x)).data(); }
-
-  /** Copy of everything a simplification step can change: domains, eliminated constraints, equivalence classes, TNF formulas. */
-  struct enr_snapshot {
-    std::vector<universe_type> dom;
-    std::vector<bool> elim;
-    std::vector<int> root;
-    std::vector<F> tnf;
-  };
-
-  template <class Seq>
-  enr_snapshot enr_take(const Seq& tnf) const {
-    enr_snapshot s;
-    for(int i = 0; i < store->vars(); ++i) { s.dom.push_back((*store)[i]); s.root.push_back(simplifier->enr_root(i)); }
-    for(int i = 0; i < tnf.size(); ++i) { s.elim.push_back(simplifier->enr_is_formula_eliminated(i)); s.tnf.push_back(tnf[i]); }
-    return s;
-  }
-
-  /** Print what `step` changed since the snapshot `s`. */
-  template <class Seq>
-  void enr_report(const char* step, const enr_snapshot& s, const Seq& tnf) const {
-    for(int i = 0; i < store->vars(); ++i) {
-      if(!(s.dom[i] == (*store)[i])) {
-        printf("%%   [%s] domain %s: ", step, enr_name(i)); s.dom[i].print(); printf(" -> "); (*store)[i].print(); printf("\n");
-      }
-      int r = simplifier->enr_root(i);
-      if(r != s.root[i]) { printf("%%   [%s] merged %s into the class of %s (now equal variables)\n", step, enr_name(i), enr_name(r)); }
-    }
-    for(int i = 0; i < tnf.size(); ++i) {
-      if(!s.elim[i] && simplifier->enr_is_formula_eliminated(i)) {
-        printf("%%   [%s] removed constraint c%d: ", step, i); tnf[i].print(); printf("\n");
-      }
-      else if(!s.elim[i] && tnf[i] != s.tnf[i]) {
-        printf("%%   [%s] rewrote constraint c%d: ", step, i); s.tnf[i].print(); printf("  ==>  "); tnf[i].print(); printf("\n");
-      }
-    }
-  }
-
-  /** `iprop->deduce(i)` that also prints which variables propagator `i` narrowed (used in the CPU fixpoint of preprocessing). */
-  bool enr_traced_deduce(size_t i) {
-    auto bc = iprop->load_deduce(i);
-    universe_type before[3] = {(*store)[bc.x.vid()], (*store)[bc.y.vid()], (*store)[bc.z.vid()]};
-    bool changed = iprop->deduce(i);
-    if(changed) {
-      bool cmp = (bc.op == lala::EQ || bc.op == lala::LEQ);
-      printf("%%   [propagation] p%d (%s = %s%s %s %s%s) narrowed:", (int)i, env.name_of(bc.x).data(), cmp ? "(" : "",
-        env.name_of(bc.y).data(), lala::string_of_sig(bc.op), env.name_of(bc.z).data(), cmp ? ")" : "");
-      AVar v[3] = {bc.x, bc.y, bc.z};
-      for(int k = 0; k < 3; ++k) {
-        if(!(before[k] == (*store)[v[k].vid()])) {
-          printf("  %s ", env.name_of(v[k]).data()); before[k].print(); printf("->"); (*store)[v[k].vid()].print();
-        }
-      }
-      printf("\n");
-    }
-    return changed;
-  }
-  //ENR STATS -- end
-
   void preprocess_tcn(F& f) {
 
     // ternarize 
@@ -635,57 +569,37 @@ public:
     size_t eliminated_variables = 0;
     local::B has_changed = true;
     GaussSeidelIteration fp_engine;
-    const bool enr_trace = enr_level() >= 2; //ENR STATS
-    enr_snapshot enr_s; //ENR STATS
     /** We apply several preprocessing steps until we reach a fixpoint. */
     while(!iprop->is_bot() && has_changed) {
       has_changed = false;
       preprocessing_fixpoint_iterations++;
-      if(enr_trace) { printf("%% [ENR] ----- simplification round %d -----\n", (int)preprocessing_fixpoint_iterations); } //ENR STATS
       SimplifierStats local_preprocessing_stats;
       // Step 1: propagation on the CPU (each propagator narrows domains until nothing changes).
       fp_engine.fixpoint(iprop->num_deductions(),
-        [&](size_t i) -> bool { if(enr_trace) { return enr_traced_deduce(i); } return iprop->deduce(i); }, //ENR STATS: was `return iprop->deduce(i);`
+        [&](size_t i) { return iprop->deduce(i); },
         [&](){ return iprop->is_bot(); },
         has_changed);
       // Step 2: variables in the same equivalence class get the intersection of their domains.
-      if(enr_trace) { enr_s = enr_take(tnf); } //ENR STATS
       if(has_changed) {
         simplifier->meet_equivalence_classes();
       }
-      if(enr_trace) { enr_report("meet_equivalence_classes", enr_s, tnf); enr_s = enr_take(tnf); } //ENR STATS
       // Step 3: algebraic rewriting rules (x = y + 0, x = y * 1, x = (y = z) with x = 1, ...).
       has_changed |= simplifier->algebraic_simplify(tnf, local_preprocessing_stats);
-      if(enr_trace) { enr_report("algebraic_simplify", enr_s, tnf); enr_s = enr_take(tnf); } //ENR STATS
       // Step 4: remove constraints that are always true for the current domains.
       simplifier->eliminate_entailed_constraints(*iprop, tnf, local_preprocessing_stats);
-      if(enr_trace) { enr_report("eliminate_entailed", enr_s, tnf); enr_s = enr_take(tnf); } //ENR STATS
       // Step 5: common subexpression elimination (x = y op z and x' = y op z  ->  x = x').
       if(num_vars < 1000000) { // otherwise ICSE is too slow, needs to be improved.
         has_changed |= simplifier->i_cse(tnf, local_preprocessing_stats);
       }
-      if(enr_trace) { enr_report("i_cse", enr_s, tnf); enr_s = enr_take(tnf); } //ENR STATS
       if(has_changed) {
         simplifier->meet_equivalence_classes();
         local_preprocessing_stats.print(stats, preprocessing_fixpoint_iterations);
       }
-      if(enr_trace) { enr_report("meet_equivalence_classes", enr_s, tnf); } //ENR STATS
       preprocessing_stats.merge(local_preprocessing_stats);
     }
     // simplifier->eliminate_entailed_constraints(*iprop, tnf, preprocessing_stats);
     // Step 6 (once, after the loop): drop variables that are fixed, merged into another one, or not used by any constraint.
     simplifier->eliminate_useless_variables(tnf, eliminated_variables);
-    if(enr_trace) { //ENR STATS
-      printf("%% [ENR] ----- eliminate_useless_variables (fixed / merged / unused) -----\n");
-      for(int i = 0; i < store->vars(); ++i) {
-        if(simplifier->enr_is_variable_eliminated(i)) {
-          int r = simplifier->enr_root(i);
-          printf("%%   removed variable %s ", enr_name(i)); (*store)[i].print();
-          if(r != i) { printf("  (equal to %s)", enr_name(r)); }
-          printf("\n");
-        }
-      }
-    }
     f = simplifier->deinterpret(tnf, true);
     F extra_f = F::make_nary(AND, std::move(extra));
     simplifier->substitute(extra_f);

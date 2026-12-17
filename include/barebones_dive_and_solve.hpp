@@ -221,13 +221,8 @@ struct BlockData {
       best_store = bt::make_shared<VStore<Itv, bt::global_allocator>, bt::global_allocator>(u_store);
       store = bt::allocate_shared<IStore, bt::pool_allocator>(store_allocator, u_store, store_allocator);
       iprop = bt::allocate_shared<IProp, bt::pool_allocator>(prop_allocator, u_iprop, store, prop_allocator);
-      //ENR CODE -- begin: the snapshot used by the restarts (only with -restart / -restart_each_block).
-      // The flag is read from the config: GridData is still incomplete here, and grid_data.enr_restart_enabled is this same value.
-      if(unified_data.root.config.enr_restart_on()) {
-        enr_snap_store = bt::make_shared<VStore<Itv, bt::global_allocator>, bt::global_allocator>(u_store);
-        enr_snap_dec.resize(decisions.size());
-      }
-      //ENR CODE -- end
+      //ENR CODE: the snapshots (enr_snap_store, enr_snap_dec) are allocated in initialize_global_data, before this kernel:
+      // block 0's snapshot is read by every block from the first subproblem on (item ROOT of round 0).
     }
   }
 
@@ -535,7 +530,7 @@ struct GridData {
    , obj_var(root.minimize_obj_var)
    , enr_restart_enabled(root.config.enr_restart_on()) //ENR CODE
    , enr_items_per_block(1024) //ENR CODE
-   , enr_items(root.config.enr_restart_on() ? static_cast<size_t>(root.stats.num_blocks) * 1024 : 0) //ENR CODE
+   , enr_items(root.config.enr_restart_on() ? static_cast<size_t>(root.stats.num_blocks) * 1024 : 1) //ENR CODE: >= 1, round 0 has the item ROOT
   {
     //ENR CODE -- begin
     int B = root.stats.num_blocks;
@@ -726,6 +721,9 @@ MemoryConfig configure_gpu_barebones(CP<Itv>& cp) {
 
   size_t estimated_global_mem = gpu_sizeof<UnifiedData>() + store_bytes * size_t{5} + iprop_bytes +
     gpu_sizeof<GridData>();
+  if(!config.enr_restart_on()) { //ENR CODE: block 0's snapshot (item ROOT of round 0) exists also without restarts.
+    estimated_global_mem += store_bytes + gpu_sizeof<LightBranch<Itv>>() * size_t{MAX_SEARCH_DEPTH} + gpu_sizeof<EnrFrontierItem>();
+  }
 
   size_t mem_for_blocks = deviceProp.totalGlobalMem - estimated_global_mem - (deviceProp.totalGlobalMem / 100 * 10);
   cp.stats.num_blocks = std::max(size_t{1}, std::min(mem_for_blocks / mem_per_block, static_cast<size_t>(cp.stats.num_blocks)));
@@ -804,6 +802,30 @@ __global__ void initialize_global_data(
   bt::unique_ptr<GridData, bt::global_allocator>* grid_data_ptr)
 {
   *grid_data_ptr = bt::make_unique<GridData, bt::global_allocator>(unified_data->root);
+  //ENR CODE -- begin: round 0 = one item ROOT = {snap 0, k 0, c 0}: block 0's snapshot holds the root store and a dummy
+  // decision at level 0 (variable 0 with its root domain, embedding it changes nothing). The snapshot is read-only during
+  // round 0; block 0 overwrites it only in its harvest, after S1. Every snapshot is allocated here (not in BlockData::allocate)
+  // so that no block reads blocks[0].enr_snap_store while it is being created. Without -restart only block 0 has one.
+  GridData& g = **grid_data_ptr;
+  const auto& u_store = *(unified_data->root.store);
+  for(int b = 0; b < g.blocks.size(); ++b) {
+    if(b == 0 || unified_data->root.config.enr_restart_on()) {
+      BlockData& bd = g.blocks[b];
+      bd.enr_snap_store = bt::make_shared<VStore<Itv, bt::global_allocator>, bt::global_allocator>(u_store);
+      bd.enr_snap_dec.resize(bd.decisions.size());
+    }
+  }
+  LightBranch<Itv>& dummy = g.blocks[0].enr_snap_dec[0];
+  dummy.var = AVar(u_store.aty(), 0);
+  dummy.children[0] = u_store[0];
+  dummy.children[1] = u_store[0];
+  dummy.current_idx = 0;
+  g.blocks[0].enr_snap_root_strategy = 0;
+  g.enr_items[0].snap = 0;
+  g.enr_items[0].k = 0;
+  g.enr_items[0].c = 0;
+  g.enr_n_items[0].store(1);
+  //ENR CODE -- end
 }
 
 #define TIMEPOINT(KIND) \
@@ -840,14 +862,6 @@ __global__ void gpu_barebones_solve(UnifiedData* unified_data, GridData* grid_da
 
   if(threadIdx.x == 0 && blockIdx.x == 0 && config.verbose_solving) {
     printf("%% GPU kernel started, starting solving...\n");
-  }
-  //ENR STATS: always printed once, proves this local build is the one running and which lala-core it was compiled with.
-  if(threadIdx.x == 0 && blockIdx.x == 0) {
-    #ifdef LALA_CORE_LOCAL_ENR
-        printf("%% [ENR] local Turbo build running (search kernel), lala-core = LOCAL clone ~/Scrivania/lala-core\n");
-    #else
-        printf("%% [ENR] local Turbo build running (search kernel), lala-core = downloaded copy in build/_deps\n");
-    #endif
   }
 
   /** A. Initialization the block data and the fixpoint engine. */
@@ -895,7 +909,7 @@ __global__ void gpu_barebones_solve(UnifiedData* unified_data, GridData* grid_da
     enr_restart = false;
     enr_open_subproblem = false;
     enr_s_bits = config.subproblems_power;
-    num_subproblems = unified_data->root.stats.eps_num_subproblems;
+    num_subproblems = size_t{1} << enr_s_bits; //ENR CODE: n << s with n = 1 item (ROOT), = eps_num_subproblems
     if(blockIdx.x == 0) { grid_data->enr_kernel_start_ns = enr_restart_now_ns(); } //ENR STATS
     //ENR CODE -- end
   }
@@ -922,44 +936,41 @@ __global__ void gpu_barebones_solve(UnifiedData* unified_data, GridData* grid_da
       block_data.next_unassigned_var = 0;
       block_data.depth = 0;
 
-      if(enr_round == 0) { //ENR CODE --begin
-        // copy just the variables at the subproblem root from the global root (depth 0) as if no restarts
-        unified_data->root.store->copy_to(group, *block_data.store);
-      }
+      //ENR CODE --begin
       //C' Rebuild the open node (item) idx >> enr_s_bits from the snapshot of the block that left it:
       // copy its root store, re-apply its path down to level k, then take child c at level k (as a backtrack does, step IV).
-      else {
-        // i prepare the current subproblem 
+      // Round 0 is not a special case: its only item is ROOT = {snap 0, k 0, c 0}, and before the kernel block 0's snapshot
+      // holds the root store with a dummy decision at level 0 (embedding it changes nothing), see initialize_global_data.
+      // i prepare the current subproblem 
+      if(threadIdx.x == 0) {
+        enr_cur_item = grid_data->enr_items[block_data.subproblem_idx >> enr_s_bits];
+      }
+      __syncthreads();
+      const BlockData& src = grid_data->blocks[enr_cur_item.snap];
+      src.enr_snap_store->copy_to(group, *block_data.store);
+      if(threadIdx.x == 0) {
+        has_changed = true;
+      }
+      __syncthreads();
+      int item_k = static_cast<int>(enr_cur_item.k); //the depth of my open subnode
+      while(has_changed) {
+        __syncthreads(); //needed?
         if(threadIdx.x == 0) {
-          enr_cur_item = grid_data->enr_items[block_data.subproblem_idx >> enr_s_bits];
+          has_changed = false;
         }
         __syncthreads();
-        const BlockData& src = grid_data->blocks[enr_cur_item.snap];
-        src.enr_snap_store->copy_to(group, *block_data.store);
-        if(threadIdx.x == 0) {
-          has_changed = true;
+        //re apply the path down to level k (fron the stack) to the current store
+        for(int i = threadIdx.x; i < item_k; i += blockDim.x) {
+          if(block_data.store->embed(src.enr_snap_dec[i].var, src.enr_snap_dec[i].current())) {
+            has_changed = true;
+          }
         }
         __syncthreads();
-        int item_k = static_cast<int>(enr_cur_item.k); //the depth of my open subnode
-        while(has_changed) {
-          __syncthreads(); //needed?
-          if(threadIdx.x == 0) {
-            has_changed = false;
-          }
-          __syncthreads();
-          //re apply the path down to level k (fron the stack) to the current store
-          for(int i = threadIdx.x; i < item_k; i += blockDim.x) {
-            if(block_data.store->embed(src.enr_snap_dec[i].var, src.enr_snap_dec[i].current())) {
-              has_changed = true;
-            }
-          }
-          __syncthreads();
-        }
-        //last step (needed for "internal/not at the bottom" open nodes)
-        if(threadIdx.x == 0) {
-          block_data.store->embed(src.enr_snap_dec[item_k].var, src.enr_snap_dec[item_k].children[enr_cur_item.c]);
-          block_data.current_strategy = src.enr_snap_root_strategy; // next_unassigned_var stays 0 (step C): the split skips the assigned variables.
-        }
+      }
+      //last step (needed for "internal/not at the bottom" open nodes)
+      if(threadIdx.x == 0) {
+        block_data.store->embed(src.enr_snap_dec[item_k].var, src.enr_snap_dec[item_k].children[enr_cur_item.c]);
+        block_data.current_strategy = src.enr_snap_root_strategy; // next_unassigned_var stays 0 (step C): the split skips the assigned variables.
       }
       //ENR CODE -- end
 

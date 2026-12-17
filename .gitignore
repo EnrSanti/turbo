@@ -27,7 +27,6 @@
 *.lib
 
 # Executables
-*.exe
 *.out
 *.app
 
@@ -38,16 +37,19 @@ build/
 venv
 benchmarks/.ipynb_checkpoints
 
-# Libre office
 benchmarks/.~*
-# ENR: heavy / generated / local stuff, never tracked
-# benchmarks (instances, MZC 2024 fzn, enr_small tests and their results); keep only upstream's MiniZinc solver config
+# heavy / generated / local stuff, never tracked
+# benchmarks (instances, MZC 2024 fzn, enr_small tests and their results, minizinc config); keep only the 3 upstream example instances
 benchmarks/*
-!benchmarks/minizinc/
+!benchmarks/accap_a3.fzn
+!benchmarks/example_wordpress7_500.fzn
+!benchmarks/trains15.fzn
 logs/
 pdfs/
 *.pdf
 .claude/
 __pycache__/
 *.pyc
-equality_thesis/
+
+# run/submit scripts (MeluXina, Helios, local series), kept local
+.to_run/
