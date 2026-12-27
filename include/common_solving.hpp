@@ -506,35 +506,6 @@ public:
     }
   }
 
-  //ENR STATS -- whole function.
-  /** Readable dump of the current problem: one line per variable (name + domain) and one line per ternary propagator.
-   * Only active when the environment variable ENR_PRINT_CP is set:  ENR_PRINT_CP=1 ./build/gpu-release/turbo ...
-   * Called by `preprocess_tcn` before and after the simplification, so the two dumps can be compared. */
-  void enr_dump(const char* title) const {
-    if(std::getenv("ENR_PRINT_CP") == nullptr) { return; }
-#ifndef TURBO_IPC_ABSTRACT_DOMAIN
-    printf("%% [ENR] ===== %s: %d variables, %d propagators, is_bot=%d =====\n",
-      title, (int)store->vars(), (int)iprop->num_deductions(), (int)iprop->is_bot());
-    // Variables: index in the store, name (from the environment `env`), current interval.
-    printf("%% [ENR] variables (index  name  domain):\n");
-    for(int i = 0; i < store->vars(); ++i) {
-      printf("%%   v%-4d %-22s ", i, env.name_of(AVar(store->aty(), i)).data());
-      (*store)[i].print();
-      printf("%s\n", (*store)[i].is_bot() ? "   <-- EMPTY" : "");
-    }
-    // Propagators: each bytecode {op, x, y, z} means  x = y op z  (for comparisons: x = (y op z), x being a 0/1 variable).
-    printf("%% [ENR] propagators (index  x = y op z):\n");
-    for(int i = 0; i < iprop->num_deductions(); ++i) {
-      auto bc = iprop->load_deduce(i);
-      bool cmp = (bc.op == lala::EQ || bc.op == lala::LEQ);
-      printf("%%   p%-4d %s = %s%s %s %s%s%s\n", i,
-        env.name_of(bc.x).data(), cmp ? "(" : "", env.name_of(bc.y).data(),
-        lala::string_of_sig(bc.op), env.name_of(bc.z).data(), cmp ? ")" : "",
-        iprop->ask(i) ? "   [entailed]" : "");
-    }
-#endif
-  }
-
   void preprocess_tcn(F& f) {
 
     // ternarize 
@@ -551,14 +522,12 @@ public:
     if(!interpret(f)) {
       exit(EXIT_FAILURE);
     }
-    enr_dump("BEFORE simplification (ternarized problem, initial domains)"); //ENR STATS
     simplifier->init_env(env);
 
     if(config.disable_simplify) {
       /** Even when we don't simplify, we still need to initialize the equivalence classes.
        * This is necessary to call `print_variable` on `simplifier` when finding a solution. */
       simplifier->initialize(num_vars, 0);
-      enr_dump("AFTER (simplification disabled: same problem, sent to the solver)"); //ENR STATS
       return;
     }
     
@@ -614,14 +583,12 @@ public:
     stats.print_stat("variables_after_simplification", num_vars);
     stats.print_stat("constraints_after_simplification", num_tnf_constraints(f2));
     if(iprop->is_bot()) {
-      enr_dump("AFTER simplification loop: FAILED at root (ternarized problem, propagated domains)"); //ENR STATS
       return;
     }
     allocate(num_vars, false);
     if(!interpret(f2)) {
       exit(EXIT_FAILURE);
     }
-    enr_dump("AFTER simplification (final problem, sent to the solver)"); //ENR STATS
   }
 
   const char* name_of_abstract_domain() const {

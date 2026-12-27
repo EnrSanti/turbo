@@ -255,10 +255,6 @@ struct Configuration {
       printf("%%%%%%mzn-stat: wac1_threshold=%" PRIu64 "\n", wac1_threshold);
     }
     printf("%%%%%%mzn-stat: seed=%" PRIu64 "\n", seed);
-    if(enr_restart_on()) { //ENR STATS
-      printf("%%%%%%mzn-stat: enr_restart_idle_pct=%" PRIu64 "\n", enr_restart_idle_pct); //ENR STATS
-      printf("%%%%%%mzn-stat: enr_restart_each_block=\"%s\"\n", enr_restart_each_block ? "yes" : "no"); //ENR STATS
-    } //ENR STATS
     printf("%%%%%%mzn-stat: eps_var_order=\"%s\"\n", eps_var_order.data());
     printf("%%%%%%mzn-stat: eps_value_order=\"%s\"\n", eps_value_order.data());
     printf("%%%%%%mzn-stat: free_search=\"%s\"\n", free_search ? "yes" : "no");

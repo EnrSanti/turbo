@@ -53,3 +53,4 @@ __pycache__/
 
 # run/submit scripts (MeluXina, Helios, local series), kept local
 .to_run/
+.vscode/
