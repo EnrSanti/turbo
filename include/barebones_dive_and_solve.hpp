@@ -815,11 +815,11 @@ __global__ void initialize_global_data(
       bd.enr_snap_dec.resize(bd.decisions.size());
     }
   }
-  LightBranch<Itv>& dummy = g.blocks[0].enr_snap_dec[0];
-  dummy.var = AVar(u_store.aty(), 0);
-  dummy.children[0] = u_store[0];
-  dummy.children[1] = u_store[0];
-  dummy.current_idx = 0;
+  LightBranch<Itv>& fst_entry = g.blocks[0].enr_snap_dec[0];
+  fst_entry.var = AVar(u_store.aty(), 0);
+  fst_entry.children[0] = u_store[0];
+  fst_entry.children[1] = u_store[0];
+  fst_entry.current_idx = 0;
   g.blocks[0].enr_snap_root_strategy = 0;
   g.enr_items[0].snap = 0;
   g.enr_items[0].k = 0;
